@@ -1,0 +1,51 @@
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+ENV/
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# IDEs and Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment Variables
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/
+
+# Apache Spark
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Build and Distribution
+build/
+dist/
+*.egg-info/
+
+# Temporary Files
+*.tmp
+*.bak
+*.orig
+
+# OS generated files
+Thumbs.db
