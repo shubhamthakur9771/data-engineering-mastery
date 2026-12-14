@@ -1,0 +1,476 @@
+# Delta Lake & Delta Live Tables: Revision Notes
+## Part 2 of 4: Creating Tables, the Delta Log in Action, Deletion Vectors, Time Travel, VACUUM, Utility Commands & Cloning
+
+> **Where we are:** Part 1 covered concepts and environment. Now we get hands-on. Throughout, keep one mental picture: **a Delta table = Parquet files + a `_delta_log` folder**, and every command you run is really just *adding entries to that log*.
+
+---
+
+## 1. Managed vs external tables (understand this first)
+
+Before creating anything, understand where the data will physically go.
+
+- **Metastore (Unity)** stores only the **table definition / metadata**: table name, column names, which schema it belongs to, managed or external.
+- The **actual data** (Parquet + Delta log) goes to cloud storage.
+
+| | **Managed table** | **External table** |
+|---|---|---|
+| Where is the data? | In the **default storage location** of the metastore/catalog/schema (Databricks decides the folder, named by IDs) | In **your own location** that you specify with `LOCATION` |
+| Who manages the data? | Databricks | You |
+| `DROP TABLE` | Removes the metadata **and the data** | Removes the metadata only. **Data stays** in your storage |
+| Typical use | Quick experiments | Real-world projects (you control the data) |
+
+In the real world you mostly create **external** tables because you want control of the storage. (With Free Edition you can only use managed tables, as the storage is Databricks-managed.)
+
+---
+
+## 2. Creating Delta tables
+
+### 2.1 With the SQL API (the recommended, simplest way)
+
+Same syntax as normal SQL. Always use the three-level name **`catalog.schema.table`**.
+
+```sql
+-- MANAGED table (no LOCATION given)
+CREATE TABLE delta_catalog.raw.managed_table (
+  id INT,
+  order_name STRING,
+  amount DOUBLE,
+  product_id INT
+)
+USING DELTA;
+```
+
+Notes:
+- `USING DELTA` is **optional**: in the latest Databricks versions every table defaults to Delta. Writing it anyway improves readability.
+- Don't confuse the table name (any name you like) with the syntax.
+
+Insert and query exactly like SQL:
+
+```sql
+INSERT INTO delta_catalog.raw.managed_table VALUES
+  (1, 'biscuits', 10, 101),
+  (2, 'noodles',  20, 102),
+  (3, 'biscuits', 30, 103);
+
+SELECT * FROM delta_catalog.raw.managed_table;
+```
+
+Nothing here is a traditional database. Everything is stored as **files**.
+
+**Where did the data go?** Catalog → your table → **Details** tab:
+- *Storage location* shows the default location (e.g. the `metastore` container). The folder structure is `<schema ID>/tables/<table ID>`.
+- Open that folder in the storage account and you'll see **a Parquet file + `_delta_log`**. That's your Delta table.
+- The **Overview** tab shows *Data source: delta*, which is how you confirm it's a Delta table.
+
+**External table:** same thing plus `LOCATION`:
+
+```sql
+CREATE TABLE delta_catalog.raw.ext_table (
+  id INT, order_name STRING, amount DOUBLE, product_id INT
+)
+USING DELTA
+LOCATION 'abfss://raw@<storage-account>.dfs.core.windows.net/external_table';
+```
+
+Now the data sits in **your** container. Easy to browse by folder name instead of hunting for table IDs.
+
+> ⚠️ **Gotcha:** if you forget the catalog name (`raw.my_table` instead of `delta_catalog.raw.my_table`), the table is created under the *default* catalog, which has no external location configured, and you get a confusing "failed to initialize / no external location" error. Always use the full three-part name.
+
+### 2.2 With the Delta API (Python)
+
+Why learn it? It depends on the developer's preference, and some features (e.g. identity columns) are only available via the Delta API. It is more flexible, especially when you have *Delta data without a table*.
+
+```python
+from delta.tables import DeltaTable
+
+(DeltaTable.createIfNotExists(spark)
+    .tableName("delta_lake.default.first_table")
+    .addColumn("id", "INT")
+    .addColumn("salary", "INT")
+    .execute())
+```
+
+Same result (a Delta table), different API.
+
+### 2.3 Constraints
+
+Just like SQL tables, you can define constraints in the table definition, e.g. `NOT NULL`:
+
+```sql
+CREATE TABLE t (
+  id INT NOT NULL,
+  salary INT
+) USING DELTA;
+```
+
+Delta enforces `NOT NULL` and `CHECK` constraints. (The speaker used "unique" only as an illustration of "you can pass constraints"; Delta does not enforce uniqueness the way an RDBMS primary key does, so rely on `NOT NULL` / `CHECK` and on MERGE to avoid duplicates.)
+
+### 2.4 Identity columns (auto-generated keys)
+
+**Scenario:** you want a column `id` filled in **automatically** (1, 2, 3 …) without supplying values, e.g. dimension surrogate keys.
+
+- Pattern: `GENERATED ALWAYS AS IDENTITY` → Delta generates the value; you never pass it.
+- You can control the **start** and **step** (e.g. start at 10, step 2 → 10, 12, 14).
+- Variants (four forms in the docs); 90% of the time you use the first:
+  - `GENERATED ALWAYS AS IDENTITY`: fully automatic ✅ recommended.
+  - `GENERATED BY DEFAULT AS IDENTITY`: lets you supply your own values *sometimes*, but then **you** must keep the values in sync with the generator (so it knows what the next number should be). Not recommended: you took on the management burden the column was supposed to remove.
+- In the Delta API you'd use `IdentityGenerator` (imported from `delta.tables`) with `start` and `step` parameters.
+
+> **Availability note:** this feature is recent. It wasn't available via the SQL API at the time of the lesson and it does **not** work on the Free Edition serverless runtime (you get "identity generator is not defined"). It works on all-purpose compute with **Databricks runtime 16+**. Know the concept and syntax even if you can't run it.
+
+### 2.5 Generated (computed) columns
+
+A column whose value is **computed from other columns** by a rule: you don't fill it in.
+
+Example: `salary_after_tax = salary * 0.7`.
+
+Things that will bite you:
+- The **expression's data type must exactly match the column type**. If `salary * 0.7` returns decimal and the column is `INT`, cast; if the column is `BIGINT`, cast to `BIGINT`. Delta's error tells you "expression type is int but column is bigint".
+- When inserting, **list the columns explicitly**: `INSERT INTO t (salary, name) VALUES (100,'aa')`. Otherwise Delta says you gave 2 values for 3 columns (same behaviour as SQL databases).
+- Other typical uses: derive `year`, `month`, `day` from a date/event-time column.
+
+```
+Insert salary=100 → salary_after_tax auto = 70
+Insert salary=200 → salary_after_tax auto = 140
+```
+
+### 2.6 Dropping a table
+
+```sql
+DROP TABLE delta_lake.default.first_table;
+```
+(Managed → data removed too; external → only metadata.)
+
+---
+
+## 3. Writing DataFrames to Delta (and peeking inside the log)
+
+Often you'll build a DataFrame in PySpark and then push it to a Delta destination.
+
+```python
+data = [(1, 'food', 100), (2, 'cc', 200)]
+df = spark.createDataFrame(data, ['id', 'category', 'amount'])
+display(df)
+
+(df.write
+   .format("delta")
+   .mode("append")                        # append | overwrite | error | ignore
+   .save("/Volumes/delta_lake/default/delta_volume/demo_sync"))
+```
+
+- **Path:** in the Free Edition you write to a **volume** folder; copy the path using the double-arrow icon next to the folder. In the Azure setup you'd write to the `abfss://` location.
+- **Write modes:** `append`, `overwrite`, `error` (default; fail if exists), `ignore`. There's **no upsert mode** in PySpark; for that you use MERGE (Part 3).
+- Number of Parquet files created depends on partitions/cores (e.g. a 4-core cluster may write 4 small files).
+
+Run the same write again and you now have more Parquet files, and the Delta log has a second JSON.
+
+### 3.1 Reading the Delta log yourself
+
+Open `_delta_log` and you'll see:
+
+- **`.json` files**: the actual transactions: `00000000000000000000.json` (first), `…01.json` (second), … Numbered in order.
+- **`.crc` files**: cyclic redundancy check files, used to verify things were written correctly (monitoring only). You can ignore them.
+- ⚠️ **Never edit or delete JSON log files.** It will mess up your table.
+
+You can read a log file with Spark:
+
+```python
+log = spark.read.format("json").load("<path>/_delta_log/00000000000000000000.json")
+display(log)
+```
+
+You'll see an `add` action with the exact file name. Delete operations produce `remove`; metadata changes produce a `metaData` action.
+
+**How a query uses the log:** the reader goes to `_delta_log`, reads **all** the JSON logs **in order (0, 1, 2 …)** and follows the instructions: add this file, add that file, remove that one. The result is the set of files that make up the *current* table. Every query does this (it isn't just reading the latest JSON).
+
+**Checkpoint files (important interview point):** you might worry that thousands of commits mean thousands of JSON files to replay. Delta handles this: **after every 10 commits it writes a checkpoint (a summary of all previous JSON logs into one Parquet checkpoint file)**. The 11th read starts from the checkpoint and only replays what comes after it. After 10 more commits (the 21st) it again reads just one checkpoint plus the newer logs.
+
+---
+
+## 4. Querying Delta data (with or without a table)
+
+**With a table:** `SELECT * FROM catalog.schema.table`.
+
+**Without a table** (just Delta files sitting in a folder): use the `delta` connector with **backticks** (the key above the Tab key, not single quotes):
+
+```sql
+SELECT * FROM delta.`abfss://raw@account.dfs.core.windows.net/external_table`;
+-- or a volume path:
+SELECT * FROM delta.`/Volumes/delta_lake/default/delta_volume/demo_sync`;
+```
+
+It behaves exactly like a table. **No need to create a table every time.** You can query Delta data directly in the lake. (Using single quotes together with backticks is a common error, so use backticks only.)
+
+---
+
+## 5. CTAS (CREATE TABLE AS SELECT)
+
+Create a new table from an existing one without writing DDL or inserting data manually:
+
+```sql
+CREATE TABLE delta_catalog.raw.ext_table_ctas
+USING DELTA
+LOCATION 'abfss://raw@account.dfs.core.windows.net/ext_table_ctas'   -- only for external
+AS SELECT * FROM delta_catalog.raw.ext_table;
+```
+
+The new folder will contain its own Parquet and `_delta_log`. CTAS is very popular and powerful. (In the real world you typically use the `LOCATION` variant to make it external.)
+
+---
+
+## 6. DML in Delta: UPDATE & DELETE, and what REALLY happens (tombstoning)
+
+> To understand the internals, **first turn OFF deletion vectors** (we'll explain why shortly), run the DML, and watch the files. Then we'll turn them back on and see what changes.
+
+**Turn deletion vectors off** (they're auto-enabled on new Databricks workspaces):
+
+```sql
+ALTER TABLE delta_catalog.raw.ext_table_dml
+SET TBLPROPERTIES ('delta.enableDeletionVectors' = false);
+```
+
+### 6.1 UPDATE: what do you expect?
+
+```sql
+UPDATE delta_catalog.raw.ext_table_dml SET amount = 30 WHERE id = 1;
+```
+
+Query result: obviously the amount changes from 10 to 30. The interesting part is **the files**.
+
+**Your intuition:** "it opens the Parquet file and edits that record." ❌ **Wrong.**
+
+**What actually happens:**
+1. The **original Parquet file is not changed**. Parquet files are immutable.
+2. Delta creates a **new Parquet file** containing **all the data**, including the update.
+3. The **old file is tombstoned**: it's *still physically there* but the Delta log says "remove this file, add that file", so the table no longer refers to it.
+
+You'll now see **two Parquet files** (the older timestamp is the old one), and both contain three records (the old one with amount=10, the new with amount=30). The table returns only 3 records because it only reads the new file.
+
+**How does the table know which file to read?** → The Delta log:
+- `00000.json`: created the table (metadata)
+- `00001.json`: *add* the first Parquet file (the insert)
+- `00002.json`: a *metadata* change (e.g. when we turned off deletion vectors, we modified table metadata; metadata = data about the table)
+- `00003.json`: **remove** the old file + **add** the new one (the UPDATE)
+
+### 6.2 DELETE: same idea
+
+```sql
+DELETE FROM delta_catalog.raw.ext_table_dml WHERE id = 1;
+```
+
+Again: the file containing that record is **tombstoned**, a **new** file is written with the remaining rows, and the log gets another JSON: *remove old, add new*. The previous file is still there physically but isn't used.
+
+> **Key point:** *Every DML command (update/delete/merge) rewrites the Parquet file(s) containing affected rows, tombstones the old ones, and records it in the log.* Without deletion vectors, even a 1-row change rewrites the **whole** file. If the file is 1 GB and you change one record of a few KB, you rewrite 1 GB.
+
+Also remember the **reading rule**: a query reads the log **from the beginning (0) up to the latest**, applying each add/remove, every time (with checkpoints every 10 commits to shortcut this).
+
+---
+
+## 7. Deletion vectors
+
+### 7.1 The problem they solve
+
+As above: without them, updating one row rewrites an entire Parquet file. For big files that's slow and wasteful in **storage and compute**.
+
+### 7.2 Definition
+
+> **Deletion vectors are a storage-optimization feature.** Instead of rewriting a whole Parquet file when rows are deleted or updated, Delta **marks the affected rows as removed** (inside a deletion vector attached to the file) and only writes the **changed records** to a new file. Reads then apply the deletion vector to resolve the current table state.
+
+They were added around Delta 2.4. They're **auto-enabled** in new Databricks workspaces. If you're puzzled by "weird extra Parquet files" in your Delta folder, that's why: it's easy to spend a whole day on this if you don't know about them.
+
+### 7.3 Walk-through
+
+Setup: file A = rows 1, 2, 3 (a table of three records; the lesson used 1 2 3 or, in another example, ids 1–4 and 5–8).
+Update row 1's amount.
+
+**Without DV:** remove A, add A' (all 3 rows rewritten, with the update).
+
+**With DV:**
+1. New file B contains **only the updated record** (just 1 row), not the whole thing.
+2. The log says: `remove A` → `add A` **with a deletion vector** (meaning "keep using A, but ignore the row that's flagged as changed") → `add B`.
+3. Reading: read A (skipping the flagged row) + read B = the correct current state.
+
+You can verify B by downloading it and opening in a Parquet viewer: it holds only the changed record.
+
+(Visual in the lesson with files "1 2 3 4" and "5 6 7 8": updating row 5 produces a small file with just row 5; the file with 5-8 is reused with a deletion vector pointing at row 5. Log: add file 1, add file 2, then remove 2 → add 3 (new, only row 5) → add 2 *with deletion vector*.)
+
+### 7.4 "Why is there a third file?": automatic compaction
+
+After the DML you may still see **one more Parquet file** than expected. Delta automatically **coalesces** (merges) the small files: the file with the 2 untouched rows + the new file with 1 changed row → combined into **one** file of 3 rows, because **reading fewer files is always faster**. This is an *additional optimization step* (the same idea as the OPTIMIZE command in Part 3), recorded in the log as *remove, remove, add* (the combined file). In `DESCRIBE HISTORY` you'll even see OPTIMIZE operations that you never ran manually.
+
+---
+
+## 8. Versioning and time travel
+
+### 8.1 Why does Delta keep "deleted" files at all?
+
+Because of **time travel**. Imagine you deleted a record and later realise you shouldn't have. If the old file is still there and the log still knows about it, you can go back. (This is why log entries say *remove* instead of physically deleting the file.)
+
+### 8.2 See every version: `DESCRIBE HISTORY`
+
+```sql
+DESCRIBE HISTORY delta_catalog.raw.ext_table_dml;
+-- or on a path:
+DESCRIBE HISTORY delta.`/path/to/delta/folder`;
+```
+
+You get a row per version (starting at **version 0**): operation (CREATE TABLE, WRITE, UPDATE, DELETE, MERGE, OPTIMIZE, SET TBLPROPERTIES…), timestamp, user, parameters, etc. **Every change creates a new version.** Versioning is the backbone of time travel.
+
+### 8.3 Restore to an earlier version
+
+```sql
+RESTORE TABLE delta_catalog.raw.ext_table_dml TO VERSION AS OF 3;
+-- or by time:
+RESTORE TABLE delta_catalog.raw.ext_table_dml TO TIMESTAMP AS OF '2025-01-05 12:36:00';
+```
+
+Result: the deleted record is back. You didn't copy any data; Delta just wrote a log entry pointing back to that older state (it's **not** referring to the later JSON). Works even if you deleted *all* records. (Don't abuse it; it's a safety net.)
+
+### 8.4 Query an old version without changing anything
+
+```sql
+SELECT * FROM my_table VERSION AS OF 2;
+SELECT * FROM my_table TIMESTAMP AS OF '2025-01-05 12:36:00';
+```
+
+- **Version** is precise ("take me to exactly version N").
+- **Timestamp** is flexible: you **don't need an exact timestamp**. Any time works and Delta gives you the state of the table *at that moment*, e.g. "what did my table look like 2 hours ago / last night?" If you use an exact commit timestamp, you land exactly on that change.
+
+Use versions when you want an exact version; use timestamps for "how was the data last night?" questions.
+
+### 8.5 How long can you go back?
+
+- The **transaction log keeps history for 30 days by default**, so you can time travel about 30 days (configurable via table properties, e.g. longer). In practice you rarely need beyond a week.
+- (Different from the VACUUM retention below. Don't mix them up: **log retention = 30 days; VACUUM's default file-retention = 7 days.**)
+
+---
+
+## 9. VACUUM: physically removing old files
+
+**Remember:** Delta Lake **never** physically removes Parquet files by itself (because of time travel). Over time you accumulate tombstoned files you're paying storage for. **`VACUUM` physically deletes them.**
+
+> ⛔ **Never** delete files manually from the folder. The log will still reference them and your queries will break, because the log says "read that partition" and it's gone.
+
+### 9.1 Default behaviour
+
+```sql
+VACUUM delta_catalog.raw.ext_table_dml;
+```
+- Removes only files **not referenced by the current table version** AND **older than the retention period: 7 days by default.**
+- So if your files are newer than 7 days, nothing is deleted. Delta is deliberately "possessive" about your data in case you need to go back.
+- The retention period can be changed through table properties.
+
+### 9.2 DRY RUN: see what would be deleted
+
+```sql
+VACUUM delta_catalog.raw.ext_table_dml RETAIN 0 HOURS DRY RUN;
+```
+Lists the files that *would* be removed without deleting anything. In real life with hundreds/thousands of files, always do this first.
+
+### 9.3 Force-delete immediately
+
+```sql
+SET spark.databricks.delta.retentionDurationCheck.enabled = false;  -- remove the safety check
+VACUUM delta_catalog.raw.ext_table_dml RETAIN 0 HOURS;
+```
+Delta warns *"are you sure you want to delete with such a low retention?"*, which is why you must disable the check explicitly (the error's "diagnose" button gives you this config). Run it and the old files are gone.
+
+### 9.4 Why would you ever force it? (Interview question)
+
+- **GDPR and similar regulations**: customers can ask a company to delete their data. Deleting rows only tombstones them; the personal data is still physically in old Parquet files. To actually erase it, you must `VACUUM`.
+- Reducing storage cost.
+
+### 9.5 Interview-ready answer and a safety tip
+
+When asked about VACUUM: explain what it does, the 7-day default, dry run, and **add that it's risky and should only be done with confirmation / senior approval**. Example risk: you vacuum with 0 hours, and your manager asks you to restore data from 10 days back; you can't. Organisations are very protective of their data; showing the same care signals responsibility.
+
+---
+
+## 10. Table utility commands
+
+| Command | What it tells you / does |
+|---|---|
+| `DESCRIBE <table>` | Quick view: column names, data types, comments (the schema) |
+| `DESCRIBE EXTENDED <table>` | Full details: catalog, database, created/updated time, type (managed/external), provider, location, predictive optimization, table properties… (in recent versions this already includes what `DESCRIBE DETAIL` shows) |
+| `DESCRIBE DETAIL <table or delta.`path`>` | Format, ID, name, location, created/modified, partition columns, clustering columns, **number of files**, size, **min reader version / writer version**, **table features** (e.g. `deletionVectors`, `appendOnly`) |
+| `DESCRIBE HISTORY <table or path>` | Every version/operation (see §8.2) |
+| `RESTORE TABLE … TO VERSION/TIMESTAMP AS OF …` | Time travel back (§8.3) |
+| `SHOW TBLPROPERTIES <table>` | All table properties: e.g. deletion vectors on, appendOnly, reader/writer versions, invariants. (Works on Delta paths too in latest versions) |
+| `VACUUM` | Physically remove old files (§9) |
+| `CLONE` | Copy a table (§11) |
+
+Notes:
+- If a SQL command isn't recognised in a Python cell, switch the cell to **SQL** (`%sql`).
+- *Table properties* can be anything you enable: deletion vectors, change data feed, merge-related settings, etc.
+- `DESCRIBE DETAIL` shows that deletion vectors were **automatically enabled** as a table feature.
+- On the Free Edition you can't see the location for managed tables (default storage); you can still read everything else.
+
+---
+
+## 11. Cloning tables: deep vs shallow
+
+Cloning = create a new table from an existing Delta table (optionally **from an older version**).
+
+```sql
+-- DEEP clone: copies data + log
+CREATE TABLE delta_catalog.raw.ext_table_deep
+DEEP CLONE delta_catalog.raw.ext_table;
+
+-- SHALLOW clone: copies only the log (metadata)
+CREATE TABLE delta_catalog.raw.ext_table_shallow
+SHALLOW CLONE delta_catalog.raw.managed_table;
+
+-- Clone from a specific version (works on a path too)
+CREATE TABLE delta_lake.default.clone_table
+DEEP CLONE delta.`<path>` VERSION AS OF 3;
+```
+
+| | **Deep clone** | **Shallow clone** |
+|---|---|---|
+| What is copied | **Delta log + data files** | **Only the Delta log** (metadata); *no data* |
+| Independence | **Fully independent** of the source | Depends on the source's files |
+| Cost | Copies data (more storage) | Very cheap/fast |
+| Risk | None from source changes | If source files are removed/vacuumed or the owner changes data, your clone **breaks** |
+| Use it for | Anything you want to keep long term (recommended default) | Quick prototyping / ad-hoc analysis you won't keep |
+
+Observations from the lab:
+- Look at the storage folders: the **deep** clone folder has `_delta_log` **+ Parquet files**; the **shallow** clone folder has **only `_delta_log`**. Yet querying the shallow clone returns data, because its log says "read these files from the source table's location".
+- **Interview Q:** *If I change the source, is the shallow clone affected?* → If you only add data, no. But if source partitions/files are removed (e.g. DML that tombstones them, then VACUUM), the clone **will have problems**. For deep clone the answer is a flat **no**: independent copy.
+- **Shallow clone is only supported for managed tables** (at the time of the lesson). Deep clone of a source into an *external* location wasn't supported either, so clones were created as managed tables.
+- Cloning can be done **from a specific version** (e.g. version 3), which is very handy to get yesterday's state into a new table.
+- Personal recommendation: **use deep clone** unless you truly need a throwaway quick copy.
+
+---
+
+## 12. Part 2 in one page
+
+- **Managed** (Databricks owns data; drop deletes data) vs **external** (your `LOCATION`; drop leaves data).
+- Create with SQL API (recommended) or Delta API (`DeltaTable.createIfNotExists`). Use three-level names.
+- Constraints: `NOT NULL`, `CHECK`. **Identity** columns (`GENERATED ALWAYS AS IDENTITY`, start/step; Delta API; runtime 16+). **Generated columns** (type must match; list columns in INSERT).
+- Write modes: `append | overwrite | error | ignore` (no upsert → MERGE).
+- Read Delta without a table: `` SELECT * FROM delta.`path` ``.
+- **CTAS** = create table from a query.
+- **Delta log:** JSON per commit (`add`, `remove`, `metaData`); `.crc` = integrity check; **checkpoint every 10 commits**; readers replay from checkpoint + newer JSONs. Never touch log files.
+- **UPDATE/DELETE (no DV):** old Parquet tombstoned, new Parquet written with the whole updated content, log says remove + add.
+- **Deletion vectors:** mark changed rows instead of rewriting whole files; new small file holds only the changed rows; auto-compaction merges files. Storage-cost optimisation. Auto-enabled in new Databricks workspaces.
+- **Time travel:** `DESCRIBE HISTORY`, `RESTORE … VERSION/TIMESTAMP AS OF`, `SELECT … VERSION/TIMESTAMP AS OF`; log history ~30 days by default.
+- **VACUUM:** removes unreferenced files; default 7 days; `DRY RUN`; `RETAIN 0 HOURS` (+ disable the retention check); GDPR is the main reason; be careful.
+- **Utility commands:** DESCRIBE / EXTENDED / DETAIL / HISTORY, SHOW TBLPROPERTIES, RESTORE, VACUUM, CLONE.
+- **Deep vs shallow clone:** deep = data + log, independent; shallow = log only, depends on the source.
+
+### Likely interview questions from this part
+1. Managed vs external table, and what happens on DROP?
+2. What actually happens in storage when you UPDATE or DELETE a row in Delta?
+3. What is tombstoning, and why doesn't Delta delete files immediately?
+4. How does a query know which Parquet files to read? Does it read only the latest JSON? *(No: it replays the log from the last checkpoint.)*
+5. What happens after 10 commits? *(A checkpoint summarising the JSONs.)*
+6. What are deletion vectors and what problem do they solve?
+7. How do you recover accidentally deleted data? *(RESTORE / time travel.)*
+8. Version vs timestamp in time travel: when use which?
+9. What does VACUUM do, what is its default retention, and when would you run it with 0 hours? *(GDPR.)*
+10. Deep vs shallow clone: differences and risks?
+11. Why can't you read one Parquet file out of a Delta folder directly?
+
+---
+
+**➡️ Say "next" for Part 3** (optimization: OPTIMIZE, Z-order, liquid clustering; schema enforcement & evolution; MERGE; Change Data Feed; UniForm; structured streaming).
